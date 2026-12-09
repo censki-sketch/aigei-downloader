@@ -23,6 +23,13 @@ assumptions:
     verification: Fingerprint local-20261116. Prior runs passed 32 and 48 tests. Final automatic-coins/manual-CAPTCHA run passed all 55 tests on 2026-11-16, including coin prompts with VIP promotion in both modes, CAPTCHA before and after confirmation, waiting beyond the start timeout, and closing/dismissing verification. HTTP simulation verified automatic confirmation followed by manual CAPTCHA in both modes, plus a committed synthetic 25-coin charge with delayed response and no retry. Owner mock discovery skipped because CLI was signed out. No real spending performed.
     source: tests/web-downloader.test.cjs; tests/queue-authorization.test.cjs; tests/db-authorization.test.cjs
     updated_at: '2026-11-16'
+  - id: current-site-router-signature
+    status: supported
+    claim: The 20261207124259 public site client routes download errors using (proc, url, download scene, replay callback); older scripts use the task options as the third argument.
+    reason: The caller must recognize both signatures to auto-confirm copper tips while preserving CAPTCHA replay callbacks.
+    verification: Read the current public resource page and aigei.js on 2026-12-09 without any account request or coin spending. jsInterface_download_proessResultJson and fget both use the new signature. Local regression fixtures cover both forms and unchanged replay callbacks.
+    source: https://cdn-sqn.aigei.com/assets/site/js-release-20261207124259/aigei.js; src/main/site-authorization.ts; tests/web-downloader.test.cjs
+    updated_at: '2026-12-09'
 fingerprints:
   - id: local-20261116
     date: '2026-11-16'

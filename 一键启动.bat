@@ -32,6 +32,26 @@ if not exist "node_modules\electron-vite\bin\electron-vite.js" (
   )
 )
 
+if not exist "node_modules\electron\dist\electron.exe" (
+  echo [SETUP] Electron executable is missing. Repairing Electron runtime...
+  if not exist "node_modules\electron\install.js" (
+    echo [ERROR] Electron package is incomplete. Run npm install and try again.
+    pause
+    exit /b 1
+  )
+  node node_modules\electron\install.js
+  if errorlevel 1 (
+    echo [ERROR] Electron runtime repair failed. Check the network and retry.
+    pause
+    exit /b 1
+  )
+  if not exist "node_modules\electron\dist\electron.exe" (
+    echo [ERROR] Electron executable is still missing. Check download settings and antivirus quarantine.
+    pause
+    exit /b 1
+  )
+)
+
 echo [START] Starting Aigei Downloader...
 node --require ./crypto-polyfill.js node_modules/electron-vite/bin/electron-vite.js dev
 set "APP_EXIT_CODE=%ERRORLEVEL%"

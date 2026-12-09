@@ -20,7 +20,7 @@ const directButton = `<li class="options-btns-right-down-Btn">
   </span></li>`
 const recommendation = '<span id="itemDownBtn_999" class="js-down-btn-with-drop-down" itemid="999" item-down-type="threeD_model"></span>'
 
-function harness(t, html, { holdReset = false, scenario = 'success', endpoint, timeoutMs, userDelay = 10, userAction = 'auto' } = {}) {
+function harness(t, html, { holdReset = false, scenario = 'success', endpoint, timeoutMs, userDelay = 10, userAction = 'auto', routerSignature = 'current' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'aigei-download-test-'))
   t.after(() => {
     assert.equal(dirname(dir), tmpdir())
@@ -33,6 +33,7 @@ function harness(t, html, { holdReset = false, scenario = 'success', endpoint, t
   const requests = []
   const resets = []
   const authorizations = []
+  const routeCalls = []
   let fileTransfers = 0
   let confirmations = 0
   let nativeDialogs = 0
@@ -57,7 +58,9 @@ function harness(t, html, { holdReset = false, scenario = 'success', endpoint, t
           fileProcess: () => this.transfer(),
           jsInterface_download_proessResultJson(response, options) {
             if (response.statusCode === 'success') site.fileProcess(response, options)
-            else site.gei.ajaxComp.ajaxExProcRoute.route(response.ajaxExProc, '/f/d', options)
+            else if (routerSignature === 'current') {
+              site.gei.ajaxComp.ajaxExProcRoute.route(response.ajaxExProc, '/f/d', 'download', site.completeCaptcha)
+            } else site.gei.ajaxComp.ajaxExProcRoute.route(response.ajaxExProc, '/f/d', options, 'download')
           },
           jsInterface_downloadConfirm: () => {
             this.dialogVisible = false
@@ -73,7 +76,10 @@ function harness(t, html, { holdReset = false, scenario = 'success', endpoint, t
           },
           gei: {
             util: { pop: () => { nativeDialogs++; this.dialogVisible = true } },
-            ajaxComp: { ajaxExProcRoute: { route: () => site.gei.util.pop() } }
+            ajaxComp: { ajaxExProcRoute: { route: (...args) => {
+              routeCalls.push(args)
+              return site.gei.util.pop()
+            } } }
           }
         }
         this.site = site
@@ -150,7 +156,8 @@ function harness(t, html, { holdReset = false, scenario = 'success', endpoint, t
       }
       if (site !== this.site || this.url === 'about:blank') return
       if (scenario === 'precheck' && !confirm) {
-        site.gei.ajaxComp.ajaxExProcRoute.route(response.ajaxExProc, '/gei-common/jsonComp/f/c', options)
+        site.gei.ajaxComp.ajaxExProcRoute.route(response.ajaxExProc, '/gei-common/jsonComp/f/c',
+          routerSignature === 'current' ? 'download' : options, site.completeCaptcha)
       } else if (scenario === 'form' && !this.captchaSolved && confirm) {
         site.gei.util.pop({ title: '验证码', message: '请完成验证码' })
       } else {
@@ -200,7 +207,7 @@ function harness(t, html, { holdReset = false, scenario = 'success', endpoint, t
   }, loaded, loaded.exports)
   return { download: (input = {}) => loaded.exports.downloadThroughWebPage(
     { itemId: targetId, title: 'Spaceship', url, ...input }, join(dir, 'spaceship.zip'), undefined, (state) => authorizations.push(structuredClone(state))),
-    windows, clicks, requests, resets, authorizations,
+    windows, clicks, requests, resets, authorizations, routeCalls,
     get fileTransfers() { return fileTransfers }, get confirmations() { return confirmations },
     get nativeDialogs() { return nativeDialogs } }
 }
@@ -352,6 +359,30 @@ for (const operationMode of ['unlock', 'download']) {
     assert.equal(app.windows[0].visible, false)
   })
 }
+
+for (const routerSignature of ['current', 'legacy']) {
+  test(routerSignature + ' router auto-confirms a coin tip with VIP promotion without showing a window', async (t) => {
+    const app = harness(t, directButton, { scenario: 'vip-promo', userAction: 'none', routerSignature })
+    const result = await app.download({ operationMode: 'unlock' })
+    assert.equal(result.success, true)
+    assert.equal(app.confirmations, 1)
+    assert.equal(app.nativeDialogs, 0)
+    assert.equal(app.windows[0].shown, 0)
+  })
+}
+
+test('current CAPTCHA route retains the site scene and replay callback unchanged', async (t) => {
+  const app = harness(t, directButton, { scenario: 'captcha', userAction: 'none' })
+  const pending = app.download({ operationMode: 'unlock' })
+  while (!app.windows[0]?.shown) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(app.routeCalls.length, 1)
+  assert.equal(app.routeCalls[0][0].procCompType, 'vcode')
+  assert.equal(app.routeCalls[0][2], 'download')
+  assert.equal(app.routeCalls[0][3], app.windows[0].site.completeCaptcha)
+  app.routeCalls[0][3]()
+  assert.equal((await pending).success, true)
+  assert.equal(app.confirmations, 1)
+})
 
 test('manual input can take longer than the normal download-start timeout', async (t) => {
   const app = harness(t, directButton, { scenario: 'captcha', timeoutMs: 250, userDelay: 450 })

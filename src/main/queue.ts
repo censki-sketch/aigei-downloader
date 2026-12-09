@@ -36,6 +36,8 @@ class DownloadQueue {
   private paused = false
   private automaticallyPaused = false
   private pauseReason: string | undefined
+  private pauseTask: DownloadQueueState['pauseTask']
+  private pausedAfterFailureRemoval = false
   private pauseKind: QueuePauseKind | undefined
   private retryLimit = 3
   private requestDelay = 5000
@@ -74,6 +76,7 @@ class DownloadQueue {
   }
 
   getState(): DownloadQueueState {
+    this.clearRemovedFailurePause()
     this.trimHourlyWindow()
     const used = this.startTimestamps.length
     const reachedCap = this.hourlyLimit > 0 && used >= this.hourlyLimit
@@ -81,6 +84,7 @@ class DownloadQueue {
       paused: this.paused,
       automaticallyPaused: this.automaticallyPaused,
       pauseReason: this.pauseReason,
+      pauseTask: this.pauseTask,
       pauseKind: this.pauseKind,
       pendingCount: this.queue.length,
       activeCount: this.active.size,
@@ -91,19 +95,43 @@ class DownloadQueue {
     }
   }
 
-  pause(reason = '下载队列已手动暂停', automaticallyPaused = false, kind: QueuePauseKind = 'manual'): void {
+  private clearRemovedFailurePause(): void {
+    if (this.pauseKind !== 'task-failure' && !this.pausedAfterFailureRemoval) return
+    const tasks = getAllTasks()
+    const causeExists = this.pauseKind === 'task-failure' && (this.pauseTask
+      ? tasks.some((task) => task.id === this.pauseTask!.id)
+      : tasks.some((task) => task.status === 'failed'))
+    if (causeExists) return
+
+    this.pauseTask = undefined
+    this.automaticallyPaused = false
+    // Deleting a failure must not silently start other tasks that can spend coins.
+    const hasWork = this.queue.length > 0 || tasks.some((task) =>
+      ['pending', 'queued', 'downloading', 'paused'].includes(task.status)
+    )
+    this.paused = hasWork
+    this.pausedAfterFailureRemoval = hasWork
+    this.pauseKind = hasWork ? 'manual' : undefined
+    this.pauseReason = hasWork ? '失败任务已移除，队列保持暂停。点击“恢复”继续剩余任务。' : undefined
+  }
+
+  pause(reason = '下载队列已手动暂停', automaticallyPaused = false, kind: QueuePauseKind = 'manual', task?: DownloadTask): void {
+    this.pausedAfterFailureRemoval = false
     this.paused = true
     this.automaticallyPaused = automaticallyPaused
     this.pauseReason = reason
+    this.pauseTask = task ? { id: task.id, title: task.title, url: task.detailUrl || task.url, error: task.error } : undefined
     this.pauseKind = kind
     this.clearTickTimer()
     this.notifyQueueState()
   }
 
   resume(): void {
+    this.pausedAfterFailureRemoval = false
     this.paused = false
     this.automaticallyPaused = false
     this.pauseReason = undefined
+    this.pauseTask = undefined
     this.pauseKind = undefined
     this.antiBotStrikes = 0
     this.notifyQueueState()
@@ -252,11 +280,7 @@ class DownloadQueue {
       deleteTask(task.id)
       this.queue = this.queue.filter((entry) => entry.id !== task.id)
     }
-    if (this.queue.length === 0 && this.active.size === 0 && this.pauseKind === 'task-failure') {
-      this.resume()
-    } else {
-      this.notifyQueueState()
-    }
+    this.notifyQueueState()
     return removable.length
   }
 
@@ -306,7 +330,7 @@ class DownloadQueue {
   private async tick(): Promise<void> {
     if (this.paused) return
 
-    while (this.active.size < this.maxConcurrent && this.queue.length > 0) {
+    while (!this.paused && this.active.size < this.maxConcurrent && this.queue.length > 0) {
       // 每小时预算
       if (this.hourlyLimit > 0) {
         this.trimHourlyWindow()
@@ -474,7 +498,8 @@ class DownloadQueue {
         this.pause(
           `检测到爱给网风控/验证码（${err.message}），将在 ${formatWait(backoff)}后再尝试，请前往"网页登录验证"检查`,
           true,
-          'anti-bot'
+          'anti-bot',
+          task
         )
         this.nextStartAt = Date.now() + backoff
         this.scheduleAutoResume(backoff)
@@ -491,12 +516,11 @@ class DownloadQueue {
         this.nextStartAt = Math.max(this.nextStartAt, Date.now() + waitMs)
       } else {
         task.status = 'failed'
+        task.speed = 0
         task.finishedAt = Date.now()
         saveTask(task)
         this.notifyStatusChange(task)
-        if (!retryable) {
-          this.pause(`任务"${task.title}"失败：${task.error}`, true, 'task-failure')
-        }
+        // 不可重试只约束当前任务（尤其扣币结果未知时），不暂停其它资源。
       }
     }
   }

@@ -174,6 +174,7 @@ export interface DownloadQueueState {
   automaticallyPaused: boolean
   pauseReason?: string
   pauseKind?: QueuePauseKind
+  pauseTask?: Pick<DownloadTask, 'id' | 'title' | 'url' | 'error'>
   pendingCount: number
   activeCount: number
   /** 下次允许开始下载的毫秒时间戳；用于前端渲染倒计时 */

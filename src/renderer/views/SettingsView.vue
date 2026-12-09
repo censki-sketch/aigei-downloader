@@ -34,7 +34,7 @@ const loadSettings = async () => {
     form.retryDelay = toSeconds(await api.settings.get('retryDelay'), 5)
     form.requestDelay = toSeconds(await api.settings.get('requestDelay'), 5)
     const hourlyRaw = await api.settings.get('hourlyLimit')
-    form.hourlyLimit = hourlyRaw === null || hourlyRaw === undefined || hourlyRaw === ''
+    form.hourlyLimit = hourlyRaw === null || hourlyRaw === undefined || hourlyRaw === '' || !Number.isFinite(Number(hourlyRaw))
       ? 60
       : Math.max(0, Math.floor(Number(hourlyRaw)))
     debugMode.value = await api.debug.getMode()
@@ -45,6 +45,10 @@ const loadSettings = async () => {
 }
 
 const save = async () => {
+  if (form.hourlyLimit == null || !Number.isSafeInteger(form.hourlyLimit) || form.hourlyLimit < 0) {
+    ElMessage.warning('每小时任务上限请输入大于等于 0 的整数，0 表示不限')
+    return
+  }
   loading.value = true
   try {
     await api.settings.set('downloadDir', form.downloadDir)
@@ -54,6 +58,8 @@ const save = async () => {
     await api.settings.set('requestDelay', String(form.requestDelay * 1000))
     await api.settings.set('hourlyLimit', String(form.hourlyLimit))
     ElMessage.success('设置已保存')
+  } catch (error: any) {
+    ElMessage.error('保存设置失败：' + (error?.message || error))
   } finally {
     loading.value = false
   }
@@ -114,14 +120,35 @@ onMounted(() => {
       <template #header>
         <div class="header">
           <span>应用设置</span>
-          <el-button size="small" :icon="Refresh" @click="loadSettings" :loading="loading">刷新</el-button>
+          <div class="header-actions">
+            <el-button size="small" type="primary" @click="save" :disabled="loading">保存设置</el-button>
+            <el-button size="small" @click="resetDefault" :disabled="loading">恢复默认</el-button>
+            <el-button size="small" :icon="Refresh" @click="loadSettings" :loading="loading">刷新</el-button>
+          </div>
         </div>
       </template>
 
       <div class="settings-scroll">
-        <section class="settings-section">
+        <div class="settings-columns">
+        <section class="settings-section settings-panel frequency-section">
+          <h3>任务频率</h3>
+          <el-form :model="form" label-width="140px" class="settings-form">
+            <el-form-item label="每小时任务上限">
+              <el-input-number v-model="form.hourlyLimit" :min="0" :precision="0" aria-label="每小时任务上限" />
+              <span class="unit">个/小时</span>
+              <div class="hint frequency-hint">默认 60，0 表示不限。按最近 60 分钟启动的任务计数，两种任务模式均计入；修改上限不会清零当前用量。</div>
+              <div class="hint frequency-hint">保存后立即生效。因达到上限暂停时，提高上限或设为不限可自动继续任务。</div>
+            </el-form-item>
+            <el-form-item label="任务间隔">
+              <el-input-number v-model="form.requestDelay" :min="1" :max="60" />
+              <span class="unit">秒</span>
+              <span class="hint inline">两次任务启动之间的间隔</span>
+            </el-form-item>
+          </el-form>
+        </section>
+        <section class="settings-section settings-panel download-section">
           <h3>下载</h3>
-          <el-form :model="form" label-width="120px" class="settings-form">
+          <el-form :model="form" label-width="140px" class="settings-form">
             <el-form-item label="保存目录">
               <div class="path-row">
                 <el-input v-model="form.downloadDir" placeholder="下载文件保存位置" />
@@ -136,12 +163,6 @@ onMounted(() => {
               <span class="hint inline">爱给网建议 1，最多 2；更高会被软件强制下调</span>
             </el-form-item>
 
-            <el-form-item label="每小时上限">
-              <el-input-number v-model="form.hourlyLimit" :min="0" :max="500" />
-              <span class="unit">个/小时</span>
-              <span class="hint inline">0 = 不限；达到上限自动暂停并倒计时恢复</span>
-            </el-form-item>
-
             <el-form-item label="重试次数">
               <el-input-number v-model="form.retryCount" :min="0" :max="10" />
             </el-form-item>
@@ -151,31 +172,16 @@ onMounted(() => {
               <span class="unit">秒</span>
             </el-form-item>
 
-            <el-form-item label="任务间隔">
-              <el-input-number v-model="form.requestDelay" :min="1" :max="60" />
-              <span class="unit">秒</span>
-              <span class="hint inline">每个下载任务之间的间隔时间</span>
-            </el-form-item>
-
-            <el-form-item>
-              <el-button type="primary" @click="save">保存设置</el-button>
-              <el-button @click="resetDefault">恢复默认</el-button>
-            </el-form-item>
           </el-form>
         </section>
-
-        <section class="settings-section">
+        </div>
+        <section class="debug-section" aria-label="排查设置">
           <h3>排查</h3>
-          <el-form label-width="120px" class="settings-form">
-            <el-form-item label="调试日志">
-              <div class="debug-row">
-                <el-switch v-model="debugMode" @change="toggleDebug" />
-                <span class="hint">{{ debugMode ? '已开启' : '开启后会在桌面生成日志文件' }}</span>
-                <el-button v-if="debugMode" size="small" @click="openLogLocation">打开日志位置</el-button>
-              </div>
-              <div v-if="debugMode" class="hint log-path">{{ logPath }}</div>
-            </el-form-item>
-          </el-form>
+          <span class="debug-label">调试日志</span>
+          <el-switch v-model="debugMode" size="small" aria-label="调试日志" @change="toggleDebug" />
+          <span class="hint debug-description">{{ debugMode ? '日志已开启' : '开启后在桌面生成日志文件' }}</span>
+          <span v-if="debugMode" class="hint log-path" :title="logPath">{{ logPath }}</span>
+          <el-button v-if="debugMode" size="small" @click="openLogLocation">打开日志位置</el-button>
         </section>
 
         <section class="settings-section">
@@ -218,6 +224,18 @@ onMounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 16px;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.header-actions .el-button + .el-button {
+  margin-left: 0;
 }
 
 .settings-scroll {
@@ -227,8 +245,51 @@ onMounted(() => {
 }
 
 .settings-section {
-  max-width: 920px;
+  min-width: 0;
   margin-bottom: 24px;
+}
+
+.settings-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  margin-bottom: 18px;
+}
+
+.settings-panel {
+  margin-bottom: 0;
+  padding: 20px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.debug-section {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border: 1px solid #ebeef5;
+  border-radius: 6px;
+  background: #fafafa;
+}
+
+.debug-section h3 {
+  margin: 0 8px 0 0;
+  color: #303133;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.debug-label {
+  font-size: 13px;
+  color: #606266;
+}
+
+.debug-section .el-button {
+  margin-left: auto;
 }
 
 .settings-section h3 {
@@ -238,12 +299,21 @@ onMounted(() => {
   font-weight: 600;
 }
 
+.frequency-section {
+  border-color: #d9ecff;
+  background: #f5faff;
+}
+
+.frequency-hint {
+  width: 100%;
+  margin-top: 6px;
+}
+
 .settings-form {
   max-width: 820px;
 }
 
-.path-row,
-.debug-row {
+.path-row {
   width: 100%;
   display: flex;
   align-items: center;
@@ -253,6 +323,28 @@ onMounted(() => {
 
 .path-row .el-input {
   min-width: 0;
+}
+
+.download-section .path-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.download-section .path-row .el-input {
+  grid-column: 1 / -1;
+}
+
+.download-section .path-row .el-button {
+  margin-left: 0;
+}
+
+.settings-panel .hint {
+  overflow-wrap: anywhere;
+}
+
+.settings-panel .hint.inline {
+  width: 100%;
+  margin: 6px 0 0;
 }
 
 .hint {
@@ -271,8 +363,8 @@ onMounted(() => {
 }
 
 .log-path {
-  width: 100%;
-  margin-top: 6px;
+  flex: 1 1 180px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -281,5 +373,15 @@ onMounted(() => {
 .notice {
   margin: 8px 0 0 18px;
   line-height: 1.8;
+}
+
+@media (max-width: 1050px) {
+  .settings-scroll {
+    padding: 20px;
+  }
+
+  .settings-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 </style>

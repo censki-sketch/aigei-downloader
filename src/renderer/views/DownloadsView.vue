@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, Delete, Download, FolderOpened, Refresh } from '@element-plus/icons-vue'
 import { api } from '../api'
+import type { DownloadQueueState } from '../../shared/types'
 
 const router = useRouter()
 const loading = ref(false)
@@ -14,6 +15,9 @@ const paused = ref(false)
 const automaticallyPaused = ref(false)
 const pauseReason = ref('')
 const pauseKind = ref<string>('')
+const pauseTask = ref<DownloadQueueState['pauseTask']>()
+const focusedTaskId = ref('')
+const taskElements = new Map<string, HTMLElement>()
 const nextStartAt = ref<number | undefined>(undefined)
 const hourlyUsed = ref(0)
 const hourlyLimit = ref(0)
@@ -48,8 +52,49 @@ const statusLabel: Record<string, string> = {
 
 const filteredTasks = computed(() => {
   if (filterStatus.value === 'all') return tasks.value
-  return tasks.value.filter((task) => task.status === filterStatus.value)
+  const filtered = tasks.value.filter((task) => filterStatus.value === 'pending'
+    ? task.status === 'pending' || task.status === 'queued'
+    : task.status === filterStatus.value)
+  return filterStatus.value === 'failed'
+    ? filtered.sort((a, b) => Number(b.finishedAt || 0) - Number(a.finishedAt || 0))
+    : filtered
 })
+// Older running main processes only provide a string; match its full prefix,
+// rather than guessing the failed task from the list's creation order.
+const pauseTaskInfo = computed(() => {
+  if (pauseTask.value) {
+    return pauseKind.value !== 'task-failure' || tasks.value.some((task) => task.id === pauseTask.value?.id)
+      ? pauseTask.value : undefined
+  }
+  return tasks.value.find((task) => task.error && pauseReason.value === `任务"${task.title}"失败：${task.error}`)
+})
+// Also handle stale state from a main process that has not restarted after HMR.
+const removedFailurePause = computed(() => pauseKind.value === 'task-failure' && !pauseTaskInfo.value)
+const hasUnfinishedTasks = computed(() => tasks.value.some((task) =>
+  ['pending', 'queued', 'downloading', 'paused'].includes(task.status)
+))
+const showPauseAlert = computed(() => paused.value && (!removedFailurePause.value || hasUnfinishedTasks.value))
+const displayedPauseReason = computed(() => removedFailurePause.value
+  ? '失败任务已移除，队列保持暂停。点击“恢复”继续剩余任务。' : pauseReason.value)
+const setTaskElement = (id: string, element: any) => {
+  if (element) taskElements.set(id, element)
+  else taskElements.delete(id)
+}
+const showFailedTasks = async () => {
+  try {
+    await loadTasks()
+    filterStatus.value = 'failed'
+    const cause = pauseTaskInfo.value
+    const target = filteredTasks.value.find((task) => task.id === cause?.id) || filteredTasks.value[0]
+    focusedTaskId.value = target?.id || ''
+    await nextTick()
+    const element = taskElements.get(focusedTaskId.value)
+    element?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    element?.focus({ preventScroll: true })
+  } catch (error: any) {
+    ElMessage.error('读取失败任务失败：' + (error?.message || error))
+  }
+}
 const totalCount = computed(() => tasks.value.length)
 const pendingCount = computed(() => tasks.value.filter((task) => task.status === 'pending' || task.status === 'queued').length)
 const downloadingCount = computed(() => tasks.value.filter((task) => task.status === 'downloading').length)
@@ -81,6 +126,7 @@ const syncQueueState = (state: any) => {
   automaticallyPaused.value = !!state?.automaticallyPaused
   pauseReason.value = state?.pauseReason || ''
   pauseKind.value = state?.pauseKind || ''
+  pauseTask.value = state?.pauseTask
   nextStartAt.value = state?.nextStartAt
   hourlyUsed.value = Number(state?.hourlyUsed) || 0
   hourlyLimit.value = Number(state?.hourlyLimit) || 0
@@ -100,7 +146,7 @@ const pauseAlertTitle = computed(() => {
     case 'hourly-limit':
       return '已达每小时下载上限：队列将自动恢复'
     case 'task-failure':
-      return '任务失败：队列已自动暂停'
+      return removedFailurePause.value ? '下载队列已暂停' : '任务失败：队列已自动暂停'
     default:
       return automaticallyPaused.value ? '下载队列已自动暂停' : '下载队列已暂停'
   }
@@ -415,43 +461,55 @@ onUnmounted(() => {
       </template>
 
       <el-alert
-        v-if="paused"
+        v-if="showPauseAlert"
         class="queue-alert"
         :title="pauseAlertTitle"
-        :description="pauseReason"
         :type="pauseAlertType"
         show-icon
         :closable="false"
       >
         <template #default>
           <div class="pause-body">
-            <div class="pause-reason">{{ pauseReason }}</div>
+            <template v-if="pauseTaskInfo">
+              <div class="pause-task-name"><strong>触发暂停的任务：</strong>{{ pauseTaskInfo.title }}</div>
+              <button class="pause-task-link" @click="openTaskUrl(pauseTaskInfo)">{{ pauseTaskInfo.url }}</button>
+              <div class="pause-reason"><strong>失败原因：</strong>{{ pauseTaskInfo.error || pauseReason }}</div>
+            </template>
+            <div v-else class="pause-reason">{{ displayedPauseReason }}</div>
             <div v-if="nextStartCountdown" class="pause-countdown">
               <span>{{ hourlyResetAt ? '预计恢复倒计时' : '下一次尝试' }}</span>
               <strong>{{ nextStartCountdown }}</strong>
             </div>
-            <div v-if="pauseKind === 'anti-bot'" class="pause-actions">
-              <el-button size="small" type="primary" @click="goVerify">前往网页登录验证</el-button>
+            <div v-if="failedCount > 0 || pauseKind === 'anti-bot'" class="pause-actions">
+              <el-button v-if="failedCount > 0" size="small" type="primary" @click="showFailedTasks">查看失败任务（{{ failedCount }}）</el-button>
+              <el-button v-if="pauseKind === 'anti-bot'" size="small" @click="goVerify">前往网页登录验证</el-button>
             </div>
           </div>
         </template>
       </el-alert>
 
-      <div v-else-if="nextStartLabel || hourlyLimit > 0" class="queue-strip">
+      <div v-else class="queue-strip">
         <div class="queue-strip-left">
           <span v-if="nextStartLabel" class="next-hint">⏱ {{ nextStartLabel }}</span>
         </div>
-        <div v-if="hourlyLimit > 0" class="hourly-usage">
+        <div class="hourly-usage">
           <span class="meta-label">本小时用量</span>
           <el-progress
+            v-if="hourlyLimit > 0"
             :percentage="hourlyPercent"
             :color="hourlyPercentColor"
             :stroke-width="6"
             :show-text="false"
             style="width: 140px"
           />
-          <strong>{{ hourlyUsed }} / {{ hourlyLimit }}</strong>
+          <strong>{{ hourlyUsed }} / {{ hourlyLimit > 0 ? hourlyLimit : '不限' }}</strong>
+          <el-button size="small" link type="primary" @click="router.push('/settings')">调整上限</el-button>
         </div>
+      </div>
+
+      <div v-if="!paused && failedCount > 0" class="failure-summary">
+        <span>有 {{ failedCount }} 个任务失败，其他任务继续执行。</span>
+        <el-button size="small" link type="danger" @click="showFailedTasks">查看失败任务</el-button>
       </div>
 
       <div v-if="filteredTasks.length === 0" class="empty-pane">
@@ -463,11 +521,19 @@ onUnmounted(() => {
       </div>
 
       <div v-else class="task-list">
-        <div v-for="task in filteredTasks" :key="task.id" class="task-item">
+        <div
+          v-for="task in filteredTasks"
+          :key="task.id"
+          :ref="(element) => setTaskElement(task.id, element)"
+          class="task-item"
+          :class="{ 'task-item-failed': task.status === 'failed', 'task-item-focused': task.id === focusedTaskId }"
+          tabindex="-1"
+        >
           <div class="task-info">
             <div class="task-title">
               <div class="title-group">
                 <span class="title-text">{{ task.title }}</span>
+                <el-tag v-if="paused && task.id === pauseTaskInfo?.id" size="small" type="danger" effect="plain">此任务触发队列暂停</el-tag>
                 <button class="url-link" :title="task.url" @click="openTaskUrl(task)">
                   {{ task.url }}
                 </button>
@@ -518,7 +584,7 @@ onUnmounted(() => {
               <span class="meta-label">保存路径</span>
               <span class="path-text">{{ task.savePath || '-' }}</span>
             </div>
-            <div v-if="task.error" class="error">{{ task.error }}</div>
+            <div v-if="task.error" class="error"><strong>失败原因：</strong>{{ task.error }}</div>
             <el-progress
               v-if="task.status === 'downloading' || task.status === 'completed'"
               :percentage="progressPercent(task)"
@@ -587,6 +653,21 @@ onUnmounted(() => {
 .queue-alert {
   flex-shrink: 0;
   margin-bottom: 12px;
+}
+
+.failure-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border: 1px solid #fbc4c4;
+  border-radius: 6px;
+  background: #fef0f0;
+  color: #c45656;
+  font-size: 13px;
 }
 
 .pause-body {
@@ -755,6 +836,45 @@ onUnmounted(() => {
 .task-info {
   flex: 1;
   min-width: 0;
+}
+
+.task-item-failed {
+  border-color: #fbc4c4;
+  background: #fff8f8;
+}
+
+.task-item-focused {
+  outline: 2px solid #f56c6c;
+  outline-offset: -2px;
+}
+
+.pause-task-name,
+.pause-reason,
+.error {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.pause-task-name {
+  font-size: 14px;
+  color: #303133;
+}
+
+.pause-task-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #409eff;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.queue-alert :deep(.el-alert__content) {
+  min-width: 0;
+  width: 100%;
 }
 
 .task-title {

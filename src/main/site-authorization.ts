@@ -53,7 +53,11 @@ export function installAuthorizationHook(itemId: string): boolean {
   if (typeof router?.route === 'function') {
     const originalRoute = router.route
     router.route = function (proc: any, url: string, options: any) {
-      if (matches(options) && handleProc(proc)) return
+      // 2026-12 site scripts pass (proc, url, scene, replayFn), whereas older
+      // scripts pass (proc, url, options, scene). Keep arguments/callback intact.
+      const forCurrentTask = matches(options) ||
+        (options === 'download' && matches(site._curFileDownOpts))
+      if (forCurrentTask && handleProc(proc)) return
       return originalRoute.apply(this, arguments)
     }
   }
